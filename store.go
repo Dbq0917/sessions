@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 
 	"github.com/gorilla/securecookie"
@@ -18,6 +19,21 @@ const (
 	// File name prefix for session files.
 	sessionFilePrefix = "session_"
 )
+
+// sessionFile is the on-disk envelope for a FilesystemStore session.
+//
+// Generation is the monotonically increasing revision of the file. Each save
+// re-reads the current file, merges only the keys changed by the saving
+// session into the latest values and writes Generation+1, so concurrent
+// requests can no longer overwrite each other's mutations with a stale copy.
+//
+// Files written by older versions contain a bare encoded values map without
+// this envelope; they are decoded as Generation zero and upgraded on the next
+// save.
+type sessionFile struct {
+	Generation uint64
+	Values     map[interface{}]interface{}
+}
 
 // Store is an interface for custom session stores.
 //
@@ -257,38 +273,176 @@ func (s *FilesystemStore) MaxAge(age int) {
 	}
 }
 
-// save writes encoded session.Values to a file.
+// sessionFilePath returns the storage path for the given session ID.
+func sessionFilePath(path, id string) string {
+	return filepath.Join(path, sessionFilePrefix+filepath.Base(id))
+}
+
+// save merges the session's changes into the latest on-disk state and writes
+// the result with an incremented generation.
+//
+// The session's current values are diffed against the snapshot captured when
+// it was loaded (or after its previous save). Only the keys this session
+// added, changed or deleted are applied to a fresh read of the file. Keys
+// written by concurrent requests are therefore preserved, and keys deleted by
+// any request remain deleted instead of being resurrected by a stale copy.
 func (s *FilesystemStore) save(session *Session) error {
-	encoded, err := securecookie.EncodeMulti(session.Name(), session.Values,
-		s.Codecs...)
+	filename := sessionFilePath(s.path, session.ID)
+
+	// Serialize the read-merge-write sequence for this process so two saves
+	// for the same session cannot interleave their re-reads and writes.
+	fileMutex.Lock()
+	defer fileMutex.Unlock()
+
+	generation, latest, err := readSessionFile(filename, session.Name(), s.Codecs)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		// The session file does not exist yet: start from an empty generation
+		// zero state and the save becomes generation one.
+		generation = 0
+		latest = make(map[interface{}]interface{})
+	}
+
+	upserts, deletes := sessionValueDelta(session.baseValues, session.Values)
+
+	merged := make(map[interface{}]interface{}, len(latest)+len(upserts))
+	for key, value := range latest {
+		merged[key] = value
+	}
+	for key, value := range upserts {
+		merged[key] = value
+	}
+	for key := range deletes {
+		delete(merged, key)
+	}
+
+	encoded, err := securecookie.EncodeMulti(session.Name(), sessionFile{
+		Generation: generation + 1,
+		Values:     merged,
+	}, s.Codecs...)
 	if err != nil {
 		return err
 	}
-	filename := filepath.Join(s.path, sessionFilePrefix+filepath.Base(session.ID))
-	fileMutex.Lock()
-	defer fileMutex.Unlock()
-	return os.WriteFile(filename, []byte(encoded), 0600)
+
+	if err := writeSessionFileAtomic(filename, []byte(encoded), 0o600); err != nil {
+		return err
+	}
+
+	// The snapshot now represents this session's own last saved state, so a
+	// later save only diffs against its newest changes.
+	session.baseValues = cloneSessionValues(session.Values)
+	return nil
 }
 
 // load reads a file and decodes its content into session.Values.
 func (s *FilesystemStore) load(session *Session) error {
-	filename := filepath.Join(s.path, sessionFilePrefix+filepath.Base(session.ID))
+	filename := sessionFilePath(s.path, session.ID)
 	fileMutex.RLock()
 	defer fileMutex.RUnlock()
-	fdata, err := os.ReadFile(filepath.Clean(filename))
+
+	_, values, err := readSessionFile(filename, session.Name(), s.Codecs)
 	if err != nil {
 		return err
 	}
-	if err = securecookie.DecodeMulti(session.Name(), string(fdata),
-		&session.Values, s.Codecs...); err != nil {
+	session.Values = values
+	session.baseValues = cloneSessionValues(values)
+	return nil
+}
+
+// readSessionFile reads and decodes a session file.
+//
+// New-format files are generation envelopes and report their generation.
+// Legacy files contain a bare encoded values map (written by older versions);
+// they are accepted unchanged and reported as generation zero so the next save
+// upgrades them to the envelope format.
+func readSessionFile(filename, name string, codecs []securecookie.Codec) (uint64, map[interface{}]interface{}, error) {
+	fdata, err := os.ReadFile(filepath.Clean(filename))
+	if err != nil {
+		return 0, nil, err
+	}
+
+	var file sessionFile
+	if err := securecookie.DecodeMulti(name, string(fdata), &file, codecs...); err == nil {
+		if file.Values == nil {
+			file.Values = make(map[interface{}]interface{})
+		}
+		return file.Generation, file.Values, nil
+	}
+
+	var values map[interface{}]interface{}
+	if err := securecookie.DecodeMulti(name, string(fdata), &values, codecs...); err != nil {
+		return 0, nil, err
+	}
+	if values == nil {
+		values = make(map[interface{}]interface{})
+	}
+	return 0, values, nil
+}
+
+// sessionValueDelta compares the baseline snapshot with the session's current
+// values and returns the keys added or changed and the keys deleted by this
+// session. reflect.DeepEqual is required because values may be slices or maps,
+// whose dynamic types are not comparable with ==.
+func sessionValueDelta(base, current map[interface{}]interface{}) (map[interface{}]interface{}, map[interface{}]struct{}) {
+	upserts := make(map[interface{}]interface{})
+	deletes := make(map[interface{}]struct{})
+
+	for key, value := range current {
+		old, ok := base[key]
+		if !ok || !reflect.DeepEqual(old, value) {
+			upserts[key] = value
+		}
+	}
+	for key := range base {
+		if _, ok := current[key]; !ok {
+			deletes[key] = struct{}{}
+		}
+	}
+	return upserts, deletes
+}
+
+// cloneSessionValues returns a shallow copy of a session values map. The copied
+// map is the baseline snapshot: later additions or removals on the live
+// session.Values map do not change it. Values themselves are treated as
+// immutable session data, matching gob-serialized session payloads.
+func cloneSessionValues(values map[interface{}]interface{}) map[interface{}]interface{} {
+	cloned := make(map[interface{}]interface{}, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
+}
+
+// writeSessionFileAtomic writes data to a temporary file in the same directory
+// and renames it over filename, so concurrent readers never observe a
+// partially written session file.
+func writeSessionFileAtomic(filename string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(filename), ".session-*.tmp")
+	if err != nil {
 		return err
 	}
-	return nil
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filename)
 }
 
 // delete session file
 func (s *FilesystemStore) erase(session *Session) error {
-	filename := filepath.Join(s.path, sessionFilePrefix+filepath.Base(session.ID))
+	filename := sessionFilePath(s.path, session.ID)
 
 	fileMutex.RLock()
 	defer fileMutex.RUnlock()

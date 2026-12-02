@@ -20,10 +20,11 @@ const flashesKey = "_flash"
 // NewSession is called by session stores to create a new session instance.
 func NewSession(store Store, name string) *Session {
 	return &Session{
-		Values:  make(map[interface{}]interface{}),
-		store:   store,
-		name:    name,
-		Options: new(Options),
+		Values:     make(map[interface{}]interface{}),
+		baseValues: make(map[interface{}]interface{}),
+		store:      store,
+		name:       name,
+		Options:    new(Options),
 	}
 }
 
@@ -38,6 +39,12 @@ type Session struct {
 	IsNew   bool
 	store   Store
 	name    string
+	// baseValues is a snapshot of Values captured when the session was loaded
+	// from a merging store or after its last successful save. FilesystemStore
+	// diffs current Values against it to find the keys this request changed so
+	// it can merge them into the latest file instead of overwriting the whole
+	// archive with a stale copy.
+	baseValues map[interface{}]interface{}
 }
 
 // Flashes returns a slice of flash messages from the session.
